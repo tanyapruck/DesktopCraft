@@ -262,6 +262,7 @@ pub(super) fn try_enable_native_desktop(
     last_seen_state: &mut Vec<u8>,
     native_display_baseline: &mut Option<String>,
     time: f64,
+    keep_enabled_on_timeout: bool,
 ) -> Result<native_filter_host::NativeTwoBoxBackgroundService, String> {
     if !enable_native_audit_physical_dpi() {
         return Err("Physical DPI-aware thread context unavailable".into());
@@ -279,9 +280,17 @@ pub(super) fn try_enable_native_desktop(
     let journal = host::data_dir().join("native-inbox-recovery.json");
     let policy = native_filter_host::native_policy_status();
     if journal.exists() && policy["mapping_present"] != true {
-        native_box_live_layout::automatic_recovery_status_or_restore(&view, true).map_err(
-            |err| format!("Interrupted Explorer checkpoint could not be restored: {err}"),
-        )?;
+        if let Err(err) = native_box_live_layout::automatic_recovery_status_or_restore(&view, true) {
+            // No exact acknowledged generation: archive only when no recorded
+            // icon moved, otherwise keep the journal for review.
+            if policy["mapping_absence_confirmed"] != true {
+                return Err(format!("Interrupted Explorer checkpoint could not be restored: {err}"));
+            }
+            native_box_live_layout::archive_unmoved_recovery_journal(&view, &journal).map_err(
+                |unmoved| format!(
+                    "Interrupted Explorer checkpoint could not be restored: {err}; {unmoved}"),
+            )?;
+        }
     }
     let bounds_before = app
         .state
@@ -331,7 +340,26 @@ pub(super) fn try_enable_native_desktop(
         host::window() as usize,
     );
     if !worker.await_ready(std::time::Duration::from_secs(6)) {
-        let _ = worker.shutdown();
+        let report = worker.shutdown();
+        // The worker may already have written a checkpoint. Archive it now,
+        // while the desktop is unchanged, so a later icon move cannot turn it
+        // into a permanent Enable lockout. Never while a detached worker or an
+        // Explorer callback mapping may still be active.
+        if report["graceful_shutdown_verified"] != false
+            && journal.exists()
+            && native_filter_host::native_policy_status()["mapping_absence_confirmed"] == true
+        {
+            if let Err(reason) = native_box_live_layout::archive_unmoved_recovery_journal(&view, &journal) {
+                host::event("INFO", "native_desktop.unmoved_journal_kept", &reason);
+            }
+        }
+        if keep_enabled_on_timeout {
+            // An automatic rebind is not the user turning DesktopCraft off.
+            // Keep the saved preference so the next launch retries instead of
+            // skipping sign-in and waiting for a manual Enable.
+            *native_last_accepted_state = None;
+            return Err("Explorer did not accept native Boxes before timeout".into());
+        }
         app.state.prefs.desktop_enabled = false;
         if native_save_permitted {
             persist_native_workspace(
