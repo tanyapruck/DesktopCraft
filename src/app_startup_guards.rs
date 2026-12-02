@@ -822,6 +822,15 @@ fn arrange_interrupted_native_desktop() -> Result<(), String> {
     }
     let view = shell::DesktopView::acquire().ok_or("Explorer Desktop unavailable")?;
     native_explorer_guard::desktop_owner(&view)?;
+    // When every recorded icon is still at its original position there is
+    // nothing to recover; do not reshuffle the desktop with Auto arrange.
+    if view.icons_visible() == Some(false) && view.set_icons_visible(true) {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    match native_box_live_layout::archive_unmoved_recovery_journal(&view, &journal) {
+        Ok(_) => return Ok(()),
+        Err(reason) => host::event("INFO", "native_desktop.unmoved_journal_kept", &reason),
+    }
     let marker = root.join("native-crash-arranged");
     // Marker is written before changing the preference, so even interruption
     // between the Explorer change and journal archive is recoverable.

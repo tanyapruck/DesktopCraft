@@ -996,6 +996,7 @@ pub(super) async fn run() {
                             &mut native_last_accepted_state, &mut native_last_accepted_revealed,
                             &mut native_last_accepted_hidden, &mut last_saved_state,
                             &mut last_seen_state, &mut native_display_baseline, get_time(),
+                            true,
                         ) {
                             Ok(worker) => {
                                 native_two_box_worker = Some(worker);
@@ -1778,6 +1779,7 @@ pub(super) async fn run() {
                         &mut last_seen_state,
                         &mut native_display_baseline,
                         input.time,
+                        false,
                     ) {
                         Ok(worker) => {
                             native_two_box_worker = Some(worker);

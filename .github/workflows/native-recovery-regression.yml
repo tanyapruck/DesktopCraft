@@ -62,3 +62,37 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  publish:
+    # Only the explicitly selected release branch in the owner repository.
+    # Never grant write access to a fork PR or publish on a failed build.
+    if: github.event_name == 'pull_request' && github.repository == 'tanyapruck/DesktopCraft' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/v0.3.4-installer-journal-retry'
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: desktopcraft-v0.3.4-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: DesktopCraft-v0.3.4-Setup-x64
+          path: dist
+      - name: Verify artifact and publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_COMMIT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum --check SHA256SUMS.txt
+          test "$(jq -r '.version' build-provenance.json)" = '0.3.4'
+          test "$(jq -r '.source_commit' build-provenance.json)" = "$RELEASE_COMMIT"
+          if gh release view v0.3.4 --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo 'Release already exists; refusing to replace published assets.'
+            exit 1
+          fi
+          gh release create v0.3.4 DesktopCraft-v0.3.4-Setup-x64.exe SHA256SUMS.txt build-provenance.json --repo "$GH_REPO" --target "$RELEASE_COMMIT" --title "DesktopCraft v0.3.4" --latest --notes "Fixes DesktopCraft staying off after Explorer was slow to respond: an automatic re-attach timeout no longer saves Desktop as disabled, and Enable no longer stays blocked by an interrupted recovery checkpoint when every recorded icon is still at its original position (Align icons to grid is restored and the checkpoint is archived; moved, missing or renamed icons still require review). Startup crash recovery no longer turns on Auto arrange when nothing moved. The installer retries transient recovery-journal access errors during update. Windows automated build and regression tests passed before packaging. Installer is unsigned."
+
