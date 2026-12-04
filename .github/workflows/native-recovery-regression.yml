@@ -37,13 +37,13 @@ jobs:
           $build = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
           $out = Join-Path $env:RUNNER_TEMP 'desktopcraft-dist'
           New-Item -ItemType Directory -Path $out -Force | Out-Null
-          $setup = Join-Path $out 'DesktopCraft-v0.3.4-Setup-x64.exe'
+          $setup = Join-Path $out 'DesktopCraft-v0.3.5-Setup-x64.exe'
           Copy-Item -LiteralPath $build.artifact.executable -Destination $setup
           $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($hash -ne $build.artifact.executable_sha256) { throw 'Installer hash mismatch' }
-          "$hash  DesktopCraft-v0.3.4-Setup-x64.exe" | Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
+          "$hash  DesktopCraft-v0.3.5-Setup-x64.exe" | Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
           [ordered]@{
-            version = '0.3.4'
+            version = '0.3.5'
             source_commit = $build.source_commit
             source_tree = $build.source_tree
             target = $build.target
@@ -57,7 +57,7 @@ jobs:
       - name: Upload verified installer candidate
         uses: actions/upload-artifact@v4
         with:
-          name: DesktopCraft-v0.3.4-Setup-x64
+          name: DesktopCraft-v0.3.5-Setup-x64
           path: ${{ runner.temp }}/desktopcraft-dist/
           if-no-files-found: error
           retention-days: 30
@@ -65,18 +65,18 @@ jobs:
   publish:
     # Only the explicitly selected release branch in the owner repository.
     # Never grant write access to a fork PR or publish on a failed build.
-    if: github.event_name == 'pull_request' && github.repository == 'tanyapruck/DesktopCraft' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/v0.3.4-installer-journal-retry'
+    if: github.event_name == 'pull_request' && github.repository == 'tanyapruck/DesktopCraft' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/v0.3.5-deferred-rebind'
     needs: windows
     runs-on: ubuntu-latest
     permissions:
       contents: write
     concurrency:
-      group: desktopcraft-v0.3.4-publish
+      group: desktopcraft-v0.3.5-publish
       cancel-in-progress: false
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: DesktopCraft-v0.3.4-Setup-x64
+          name: DesktopCraft-v0.3.5-Setup-x64
           path: dist
       - name: Verify artifact and publish GitHub Release
         shell: bash
@@ -88,11 +88,11 @@ jobs:
           set -euo pipefail
           cd dist
           sha256sum --check SHA256SUMS.txt
-          test "$(jq -r '.version' build-provenance.json)" = '0.3.4'
+          test "$(jq -r '.version' build-provenance.json)" = '0.3.5'
           test "$(jq -r '.source_commit' build-provenance.json)" = "$RELEASE_COMMIT"
-          if gh release view v0.3.4 --repo "$GH_REPO" >/dev/null 2>&1; then
+          if gh release view v0.3.5 --repo "$GH_REPO" >/dev/null 2>&1; then
             echo 'Release already exists; refusing to replace published assets.'
             exit 1
           fi
-          gh release create v0.3.4 DesktopCraft-v0.3.4-Setup-x64.exe SHA256SUMS.txt build-provenance.json --repo "$GH_REPO" --target "$RELEASE_COMMIT" --title "DesktopCraft v0.3.4" --latest --notes "Fixes DesktopCraft staying off after Explorer was slow to respond: an automatic re-attach timeout no longer saves Desktop as disabled, and Enable no longer stays blocked by an interrupted recovery checkpoint when every recorded icon is still at its original position (Align icons to grid is restored and the checkpoint is archived; moved, missing or renamed icons still require review). Startup crash recovery no longer turns on Auto arrange when nothing moved. The installer retries transient recovery-journal access errors during update. Windows automated build and regression tests passed before packaging. Installer is unsigned."
+          gh release create v0.3.5 DesktopCraft-v0.3.5-Setup-x64.exe SHA256SUMS.txt build-provenance.json --repo "$GH_REPO" --target "$RELEASE_COMMIT" --title "DesktopCraft v0.3.5" --latest --notes "Reopens DesktopCraft automatically about 20 seconds when Explorer stalls long enough to detach it and the app cannot reattach in place, instead of staying closed. Automatic reopening happens at most 3 times in 30 minutes and only after a clean exit with no pending recovery checkpoint. Includes all v0.3.4 fixes. Windows automated build and regression tests passed before packaging. Installer is unsigned."
 

@@ -15,6 +15,10 @@ pub(super) fn startup() {
     if args.get(1).is_some_and(|a| a == "--native-crash-watch") {
         std::process::exit(run_native_crash_watch(&args[2..]));
     }
+    #[cfg(windows)]
+    if args.get(1).is_some_and(|a| a == "--relaunch-after-detach") {
+        std::process::exit(run_relaunch_after_detach(&args[2..]));
+    }
     if has("--modern-menu-screenshot") || has("--modern-menu-preview") {
         eprintln!("The simulated menu preview was removed. Capture the Explorer menu from a physical right-click in an isolated Windows 11 session.");
         std::process::exit(2);
