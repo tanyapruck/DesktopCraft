@@ -33,7 +33,7 @@ pub(super) fn update_install_safe_state(
 pub(super) fn update_install_quiescent() -> bool {
     update_install_safe_state(
         host::instance_running(),
-        host::data_dir().join("native-inbox-recovery.json").exists(),
+        !matches!(host::data_dir().join("native-inbox-recovery.json").try_exists(), Ok(false)),
         native_filter_host::native_policy_status()["mapping_absence_confirmed"]!=true,
     )
 }
@@ -736,6 +736,227 @@ pub(super) fn start_native_crash_watch() {
     }
 }
 
+/// Explorer can stall beyond the native policy lease (screen wake, heavy
+/// file notifications). The UI then exits safely. Reopen it a little later,
+/// at most `RELAUNCH_MAX` times per `RELAUNCH_WINDOW_SECS`, so a broken
+/// Explorer cannot cause an endless open/close loop.
+#[cfg(windows)]
+const RELAUNCH_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
+#[cfg(windows)]
+const RELAUNCH_MAX: usize = 3;
+#[cfg(windows)]
+const RELAUNCH_WINDOW_SECS: u64 = 30 * 60;
+
+/// Recent relaunch times still inside the budget window, oldest first.
+#[cfg(windows)]
+fn recent_relaunches(history: &[u64], now: u64) -> Vec<u64> {
+    history.iter().copied()
+        .filter(|&at| at <= now && now - at < RELAUNCH_WINDOW_SECS)
+        .collect()
+}
+
+#[cfg(windows)]
+fn relaunch_allowed(history: &[u64], now: u64) -> bool {
+    recent_relaunches(history, now).len() < RELAUNCH_MAX
+}
+
+/// Two identical, non-empty monitor layouts `DISPLAY_SETTLE` apart, within
+/// `DISPLAY_SETTLE_ATTEMPTS` samples.
+#[cfg(windows)]
+const DISPLAY_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(windows)]
+const DISPLAY_SETTLE_ATTEMPTS: usize = 24;
+/// Each `wait_for_native_crash_detach` call waits about 8 s.
+#[cfg(windows)]
+const DETACH_ATTEMPTS: usize = 15;
+
+#[cfg(windows)]
+fn display_settled(samples: impl IntoIterator<Item = String>) -> bool {
+    let mut previous: Option<String> = None;
+    for sample in samples {
+        if !sample.is_empty() && previous.as_deref() == Some(sample.as_str()) {
+            return true;
+        }
+        previous = Some(sample);
+    }
+    false
+}
+
+#[cfg(windows)]
+fn wait_for_stable_display() -> bool {
+    let samples = (0..=DISPLAY_SETTLE_ATTEMPTS).map(|attempt| {
+        if attempt > 0 { std::thread::sleep(DISPLAY_SETTLE); }
+        host::signature(&host::monitors())
+    });
+    display_settled(samples)
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn display_settles_only_on_two_equal_non_empty_layouts() {
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert!(display_settled(s(&["A", "A"])));
+    assert!(display_settled(s(&["A", "A|B", "A|B"])));
+    assert!(!display_settled(s(&["A", "A|B", "A"])));
+    assert!(!display_settled(s(&["", ""])));
+    assert!(!display_settled(s(&["A"])));
+}
+
+/// Called once when the UI is about to exit because the Explorer worker
+/// stopped on its own (not a user quit). Spawns a watcher that waits for
+/// this exact process to exit before deciding anything.
+/// Set on a process the relaunch helper started, so a reopen that meets a
+/// still-stalled Explorer may ask for another attempt within the budget.
+#[cfg(windows)]
+pub(crate) const RELAUNCHED_ENV: &str = "DESKTOPCRAFT_RELAUNCHED";
+
+#[cfg(windows)]
+pub(super) fn request_relaunch_after_detach() {
+    use winapi::um::{handleapi::{CloseHandle, DuplicateHandle}, processthreadsapi::GetCurrentProcess};
+    let result = (|| -> Result<(), String> {
+        let stamp = process_creation_stamp(unsafe { GetCurrentProcess() })
+            .ok_or("Owner creation time unavailable")?;
+        // The UI may exit within milliseconds. Hand the helper an inherited
+        // handle so it can still wait on this exact process after it exits.
+        let mut inherited: winapi::um::winnt::HANDLE = std::ptr::null_mut();
+        // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION; no write/terminate rights.
+        if unsafe { DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(),
+            &mut inherited, 0x0010_1000, 1, 0) } == 0 {
+            return Err("Could not create the relaunch wait handle".into());
+        }
+        let spawned = std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| {
+            std::process::Command::new(exe)
+                .args(["--relaunch-after-detach", &std::process::id().to_string(),
+                    &stamp.to_string(), &(inherited as usize).to_string()])
+                .spawn().map(|_| ()).map_err(|e| e.to_string())
+        });
+        unsafe { CloseHandle(inherited); }
+        spawned
+    })();
+    match result {
+        Ok(()) => host::event("INFO", "native_desktop.relaunch_scheduled",
+            "DesktopCraft will reopen after Explorer settles"),
+        Err(reason) => host::event("WARN", "native_desktop.relaunch_unavailable", &reason),
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn run_relaunch_after_detach(args: &[String]) -> i32 {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use winapi::um::processthreadsapi::{GetExitCodeProcess, OpenProcess};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitForSingleObject(handle: winapi::um::winnt::HANDLE, milliseconds: u32) -> u32;
+    }
+    if !cfg!(feature = "native-release") {
+        return 2;
+    }
+    let [pid, stamp, inherited] = args else { return 2; };
+    let (Ok(pid), Ok(stamp), Ok(inherited)) =
+        (pid.parse::<u32>(), stamp.parse::<u64>(), inherited.parse::<usize>()) else { return 2; };
+    if pid == 0 || pid == std::process::id() { return 2; }
+    // Prefer the handle the parent passed down: it stays valid even if the
+    // parent already exited. Fall back to opening by PID.
+    let handle = if inherited != 0 && process_creation_stamp(inherited as _) == Some(stamp) {
+        inherited as winapi::um::winnt::HANDLE
+    } else {
+        // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION; no write/terminate rights.
+        unsafe { OpenProcess(0x0010_1000, 0, pid) }
+    };
+    if handle.is_null() { return 2; }
+    let owner = unsafe { OwnedHandle::from_raw_handle(handle.cast()) };
+    let handle = owner.as_raw_handle().cast();
+    if process_creation_stamp(handle) != Some(stamp) { return 2; }
+    if unsafe { WaitForSingleObject(handle, u32::MAX) } != 0 { return 2; }
+    let mut code = 0;
+    if unsafe { GetExitCodeProcess(handle, &mut code) } == 0 { return 2; }
+    drop(owner);
+    // A crash belongs to the crash watcher, never to an automatic reopen.
+    let root = host::data_dir();
+    if code != 0 {
+        host::event("INFO", "native_desktop.relaunch_skipped", "Previous exit was not clean");
+        return 0;
+    }
+    std::thread::sleep(RELAUNCH_DELAY);
+    if !enable_native_audit_physical_dpi() {
+        host::event("WARN", "native_desktop.relaunch_skipped", "Physical DPI awareness unavailable");
+        return 2;
+    }
+    // A monitor change can keep re-shaping the desktop for a while (a screen
+    // waking up, a dock reconnecting). Reopen only on a settled layout.
+    if !wait_for_stable_display() {
+        host::event("INFO", "native_desktop.relaunch_skipped", "Monitor layout did not settle");
+        return 0;
+    }
+    // A clean exit can still leave a checkpoint when the Explorer worker did
+    // not finish in time (for example on a monitor change). The reopened
+    // instance resolves it at startup, exactly like a manual launch. Give
+    // Explorer time to drop the native callback mapping first; if it never
+    // does, reopen anyway so the startup recovery dialog explains why,
+    // instead of staying closed without a word.
+    if root.join("native-inbox-recovery.json").exists() {
+        shell::init();
+        let detached = (0..DETACH_ATTEMPTS).any(|_| wait_for_native_crash_detach().is_ok());
+        if !detached {
+            host::event("WARN", "native_desktop.relaunch_detach_unconfirmed",
+                "Explorer callback mapping still present; reopening so startup recovery can report it");
+        }
+    }
+    let enabled = State::load(&root.join("data/workspace.json"))
+        .is_ok_and(|st| st.prefs.desktop_enabled);
+    if !enabled || host::instance_running() {
+        return 0;
+    }
+    let history_path = root.join("native-relaunch-history.json");
+    let history: Vec<u64> = std::fs::read(&history_path).ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if !relaunch_allowed(&history, now) {
+        host::event("WARN", "native_desktop.relaunch_budget_exhausted",
+            "Explorer stopped DesktopCraft repeatedly; not reopening automatically");
+        return 0;
+    }
+    let mut recent = recent_relaunches(&history, now);
+    recent.push(now);
+    // The budget must be recorded before reopening; an unwritable or torn
+    // history file must never mean unlimited relaunches.
+    let staged = root.join("native-relaunch-history.json.tmp");
+    let recorded = serde_json::to_vec(&recent).map_err(|e| e.to_string())
+        .and_then(|bytes| std::fs::write(&staged, bytes).map_err(|e| e.to_string()))
+        .and_then(|()| std::fs::rename(&staged, &history_path).map_err(|e| e.to_string()));
+    if let Err(reason) = recorded {
+        host::event("WARN", "native_desktop.relaunch_budget_unrecorded", &reason);
+        return 0;
+    }
+    let Ok(exe) = std::env::current_exe() else { return 2; };
+    match std::process::Command::new(exe).arg("--at-sign-in").env(RELAUNCHED_ENV, "1").spawn() {
+        Ok(_) => {
+            host::event("INFO", "native_desktop.relaunched", "Reopened after Explorer detached");
+            0
+        }
+        Err(e) => {
+            host::event("WARN", "native_desktop.relaunch_failed", &e.to_string());
+            2
+        }
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn relaunch_budget_allows_three_per_half_hour() {
+    let now = 10_000;
+    assert!(relaunch_allowed(&[], now));
+    assert!(relaunch_allowed(&[now - 60, now - 30], now));
+    assert!(!relaunch_allowed(&[now - 600, now - 60, now - 30], now));
+    // Entries older than the window no longer count.
+    assert!(relaunch_allowed(&[now - RELAUNCH_WINDOW_SECS, now - 60, now - 30], now));
+    // Clock went backwards: future entries are ignored, not trusted.
+    assert!(relaunch_allowed(&[now + 5, now + 6, now + 7], now));
+    assert_eq!(recent_relaunches(&[1, now - 5, now + 1], now), vec![now - 5]);
+}
+
 #[cfg(windows)]
 fn crash_arrange_required(exit_code: u32, pending_checkpoint: bool) -> bool {
     exit_code != 0 && pending_checkpoint
@@ -822,6 +1043,21 @@ fn arrange_interrupted_native_desktop() -> Result<(), String> {
     }
     let view = shell::DesktopView::acquire().ok_or("Explorer Desktop unavailable")?;
     native_explorer_guard::desktop_owner(&view)?;
+    // When every recorded icon is still at its original position there is
+    // nothing to recover; do not reshuffle the desktop with Auto arrange.
+    if view.icons_visible() == Some(false) && view.set_icons_visible(true) {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    match native_box_live_layout::archive_unmoved_recovery_journal(&view, &journal) {
+        Ok(_) => return Ok(()),
+        Err(reason) => host::event("INFO", "native_desktop.unmoved_journal_kept", &reason),
+    }
+    // Spread out only the parked or off-screen icons. Auto arrange (below)
+    // reshuffles the whole Desktop and stays the last resort.
+    match native_box_live_layout::unstack_interrupted_desktop(&view, &journal) {
+        Ok(_) => return Ok(()),
+        Err(reason) => host::event("INFO", "native_desktop.unstack_refused", &reason),
+    }
     let marker = root.join("native-crash-arranged");
     // Marker is written before changing the preference, so even interruption
     // between the Explorer change and journal archive is recoverable.
