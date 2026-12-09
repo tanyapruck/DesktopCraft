@@ -760,6 +760,48 @@ fn relaunch_allowed(history: &[u64], now: u64) -> bool {
     recent_relaunches(history, now).len() < RELAUNCH_MAX
 }
 
+/// Two identical, non-empty monitor layouts `DISPLAY_SETTLE` apart, within
+/// `DISPLAY_SETTLE_ATTEMPTS` samples.
+#[cfg(windows)]
+const DISPLAY_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(windows)]
+const DISPLAY_SETTLE_ATTEMPTS: usize = 24;
+/// Each `wait_for_native_crash_detach` call waits about 8 s.
+#[cfg(windows)]
+const DETACH_ATTEMPTS: usize = 15;
+
+#[cfg(windows)]
+fn display_settled(samples: impl IntoIterator<Item = String>) -> bool {
+    let mut previous: Option<String> = None;
+    for sample in samples {
+        if !sample.is_empty() && previous.as_deref() == Some(sample.as_str()) {
+            return true;
+        }
+        previous = Some(sample);
+    }
+    false
+}
+
+#[cfg(windows)]
+fn wait_for_stable_display() -> bool {
+    let samples = (0..=DISPLAY_SETTLE_ATTEMPTS).map(|attempt| {
+        if attempt > 0 { std::thread::sleep(DISPLAY_SETTLE); }
+        host::signature(&host::monitors())
+    });
+    display_settled(samples)
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn display_settles_only_on_two_equal_non_empty_layouts() {
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert!(display_settled(s(&["A", "A"])));
+    assert!(display_settled(s(&["A", "A|B", "A|B"])));
+    assert!(!display_settled(s(&["A", "A|B", "A"])));
+    assert!(!display_settled(s(&["", ""])));
+    assert!(!display_settled(s(&["A"])));
+}
+
 /// Called once when the UI is about to exit because the Explorer worker
 /// stopped on its own (not a user quit). Spawns a watcher that waits for
 /// this exact process to exit before deciding anything.
@@ -829,14 +871,37 @@ pub(super) fn run_relaunch_after_detach(args: &[String]) -> i32 {
     let mut code = 0;
     if unsafe { GetExitCodeProcess(handle, &mut code) } == 0 { return 2; }
     drop(owner);
-    // A crash or an unresolved checkpoint belongs to the crash watcher and the
-    // next normal launch, never to an automatic reopen.
+    // A crash belongs to the crash watcher, never to an automatic reopen.
     let root = host::data_dir();
-    if code != 0 || root.join("native-inbox-recovery.json").exists() {
+    if code != 0 {
         host::event("INFO", "native_desktop.relaunch_skipped", "Previous exit was not clean");
         return 0;
     }
     std::thread::sleep(RELAUNCH_DELAY);
+    if !enable_native_audit_physical_dpi() {
+        host::event("WARN", "native_desktop.relaunch_skipped", "Physical DPI awareness unavailable");
+        return 2;
+    }
+    // A monitor change can keep re-shaping the desktop for a while (a screen
+    // waking up, a dock reconnecting). Reopen only on a settled layout.
+    if !wait_for_stable_display() {
+        host::event("INFO", "native_desktop.relaunch_skipped", "Monitor layout did not settle");
+        return 0;
+    }
+    // A clean exit can still leave a checkpoint when the Explorer worker did
+    // not finish in time (for example on a monitor change). The reopened
+    // instance resolves it at startup, exactly like a manual launch. Give
+    // Explorer time to drop the native callback mapping first; if it never
+    // does, reopen anyway so the startup recovery dialog explains why,
+    // instead of staying closed without a word.
+    if root.join("native-inbox-recovery.json").exists() {
+        shell::init();
+        let detached = (0..DETACH_ATTEMPTS).any(|_| wait_for_native_crash_detach().is_ok());
+        if !detached {
+            host::event("WARN", "native_desktop.relaunch_detach_unconfirmed",
+                "Explorer callback mapping still present; reopening so startup recovery can report it");
+        }
+    }
     let enabled = State::load(&root.join("data/workspace.json"))
         .is_ok_and(|st| st.prefs.desktop_enabled);
     if !enabled || host::instance_running() {
@@ -986,6 +1051,12 @@ fn arrange_interrupted_native_desktop() -> Result<(), String> {
     match native_box_live_layout::archive_unmoved_recovery_journal(&view, &journal) {
         Ok(_) => return Ok(()),
         Err(reason) => host::event("INFO", "native_desktop.unmoved_journal_kept", &reason),
+    }
+    // Spread out only the parked or off-screen icons. Auto arrange (below)
+    // reshuffles the whole Desktop and stays the last resort.
+    match native_box_live_layout::unstack_interrupted_desktop(&view, &journal) {
+        Ok(_) => return Ok(()),
+        Err(reason) => host::event("INFO", "native_desktop.unstack_refused", &reason),
     }
     let marker = root.join("native-crash-arranged");
     // Marker is written before changing the preference, so even interruption

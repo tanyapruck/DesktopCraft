@@ -122,6 +122,112 @@ pub fn archive_unmoved_recovery_journal(
     Ok(archived)
 }
 
+/// An interrupted session leaves hidden Box icons parked together on one
+/// point (owner decision 0001). Plan moves for the icons stacked on one exact
+/// point onto free Desktop grid cells nearest to that point; every other icon,
+/// including one left outside the connected monitors, keeps its position
+/// (Explorer owns where icons go when a monitor disappears). In each stack the
+/// icon with the first path stays put. The Desktop grid is verified from
+/// single loose icons only (not Box icons, not the park point); when they do
+/// not verify it, Explorer's default grid on the main work area is used.
+pub(super) fn plan_interrupted_unstack(
+    items:&[ViewItem],monitors:&[host::Monitor],main_cell:(i32,i32),
+    box_paths:&BTreeSet<String>,park:Option<(i32,i32)>,
+)->Result<Vec<(String,(i32,i32))>,String>{
+    let mut sorted=items.iter().collect::<Vec<_>>();
+    sorted.sort_by_key(|item| item.path.to_lowercase());
+    let mut taken=BTreeSet::new();
+    let (mut kept,mut displaced)=(Vec::new(),Vec::new());
+    for item in sorted{
+        if taken.insert(item.pos) { kept.push(item); } else { displaced.push(item); }
+    }
+    if displaced.is_empty(){
+        return Ok(Vec::new());
+    }
+    let main=monitors.iter().find(|m| m.primary).or_else(|| monitors.first())
+        .ok_or("No connected monitors")?;
+    let stacked=|pos:(i32,i32)| items.iter().filter(|item| item.pos==pos).count()>1;
+    let grid_positions=kept.iter()
+        .filter(|item| !stacked(item.pos) && park!=Some(item.pos)
+            && !box_paths.contains(&item.path.to_lowercase()))
+        .map(|item| item.pos).collect::<Vec<_>>();
+    let origin=grid_origin_for_screen(monitor_rect(main),&grid_positions,main_cell)
+        .unwrap_or_else(|_| {
+            let area=if main.work[2]>0 && main.work[3]>0 { main.work } else { main.rect };
+            (area[0]+11,area[1]+2)
+        });
+    let mut occupied=kept.iter()
+        .map(|item| (item.pos,cell_for_point(item.pos,main_cell,monitors)))
+        .collect::<Vec<_>>();
+    let mut moves=Vec::with_capacity(displaced.len());
+    for item in displaced{
+        let (at,cell)=find_clear_desktop_cell_across_monitors(
+            item.pos,origin,main_cell,monitors,&occupied,&[])?;
+        occupied.push((at,cell));
+        moves.push((item.path.clone(),at));
+    }
+    Ok(moves)
+}
+
+/// Recovery for a checkpoint that cannot be verified (for example one
+/// recorded on another monitor layout): spread out only the stacked icons
+/// instead of Auto-arranging the whole Desktop, restore the recorded
+/// Align-to-Grid preference and archive the checkpoint. The caller must
+/// already have confirmed that no Explorer native callback mapping is
+/// attached, and falls back to Auto arrange when this refuses.
+pub fn unstack_interrupted_desktop(
+    view:&DesktopView,
+    journal:&std::path::Path,
+)->Result<PathBuf,String>{
+    if view.icons_visible()!=Some(true){
+        return Err("Explorer desktop icons are not visible".into());
+    }
+    let data:Value=std::fs::read(journal).ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or("Recovery journal unreadable")?;
+    if data["format"]!=1 {
+        return Err("Recovery journal format unsupported".into());
+    }
+    let box_paths=data["allowed_box_paths"].as_array().into_iter().flatten()
+        .filter_map(|p| p.as_str()).map(str::to_lowercase).collect::<BTreeSet<_>>();
+    let park=data["hidden_park_point"]["x"].as_i64().zip(data["hidden_park_point"]["y"].as_i64())
+        .and_then(|(x,y)| Some((i32::try_from(x).ok()?,i32::try_from(y).ok()?)));
+    let cell=view.spacing().ok_or("Explorer icon spacing unavailable")?;
+    let monitors=host::monitors();
+    let moves=plan_interrupted_unstack(&view.items(),&monitors,cell,&box_paths,park)?;
+    if !moves.is_empty() && view.position(&moves)!=moves.len(){
+        return Err("Explorer refused to move stacked desktop icons".into());
+    }
+    // Explorer re-snaps icons on a monitor with another DPI about a second
+    // later; check the settled result, again after Align-to-Grid returns.
+    let still_stacked=|| {
+        std::thread::sleep(Duration::from_millis(1200));
+        let after=view.items();
+        let off_target=moves.iter().filter(|(path,at)| !after.iter()
+            .any(|i| i.path.eq_ignore_ascii_case(path) && i.pos==*at)).count();
+        let stacked=!plan_interrupted_unstack(&after,&monitors,cell,&box_paths,park)
+            .is_ok_and(|left| left.is_empty());
+        (stacked,off_target)
+    };
+    if !moves.is_empty() && still_stacked().0 {
+        return Err("Desktop icons are still stacked after the move".into());
+    }
+    if let Some(original)=data["original_snap_to_grid"].as_bool(){
+        if view.snap_to_grid()!=Some(original) && !view.set_snap_to_grid(original){
+            return Err("Explorer refused to restore Align icons to grid".into());
+        }
+    }
+    let (stacked,off_target)=still_stacked();
+    if stacked {
+        return Err("Desktop icons are stacked again after restoring Align icons to grid".into());
+    }
+    let archived=archive_stale_recovery_journal(journal)?;
+    host::event("INFO","native_desktop.interrupted_unstacked",&format!(
+        "{} stacked icons moved to free Desktop cells ({off_target} settled off their planned cell); checkpoint archived at {}",
+        moves.len(),archived.display()));
+    Ok(archived)
+}
+
 /// User-confirmed interactive startup recovery when automatic exact-ACK
 /// verification cannot proceed (e.g. Explorer icon spacing shifted before the
 /// previous session ended). Restores Box-managed and nudged icons that still
@@ -273,6 +379,101 @@ mod manual_recovery_preimage_tests{
             {"path":"c:\\users\\u\\desktop\\A.TXT","label":"a.txt","x":10,"y":20},
         ]);
         assert!(unmoved_journal_baseline_intact(&duplicate,&current,"SIG").is_err());
+    }
+
+    fn monitor(key:&str,x:i32,y:i32,dpi:u32,primary:bool)->host::Monitor{
+        host::Monitor{key:key.into(),rect:[x,y,2560,1440],work:[x,y,2560,1380],dpi,primary}
+    }
+
+    fn apply(items:&[ViewItem],moves:&[(String,(i32,i32))])->Vec<ViewItem>{
+        let mut after=items.to_vec();
+        for (path,at) in moves{
+            after.iter_mut().find(|i| &i.path==path).unwrap().pos=*at;
+        }
+        after
+    }
+
+    #[test]
+    fn unstack_moves_only_parked_icons_to_free_cells(){
+        let monitors=[monitor("main",0,0,96,true)];
+        let cell=(75,107);
+        let none=BTreeSet::new();
+        let items=vec![
+            item("C:\\d\\a.lnk","a",11,2),
+            item("C:\\d\\b.lnk","b",86,2),
+            // Three hidden icons parked on one point, the first one stays.
+            item("C:\\d\\p1.lnk","p1",2411,1216),
+            item("C:\\d\\p2.lnk","p2",2411,1216),
+            item("C:\\d\\p3.lnk","p3",2411,1216),
+            // Left on a monitor that is gone: Explorer's call, not ours.
+            item("C:\\d\\z.lnk","z",3000,300),
+        ];
+        let moves=plan_interrupted_unstack(&items,&monitors,cell,&none,Some((2411,1216))).unwrap();
+        let moved=moves.iter().map(|(p,_)| p.as_str()).collect::<Vec<_>>();
+        assert_eq!(moved,["C:\\d\\p2.lnk","C:\\d\\p3.lnk"]);
+        let mut targets=moves.iter().map(|(_,at)| *at).collect::<Vec<_>>();
+        for &at in &targets{
+            assert_eq!(((at.0-11).rem_euclid(75),(at.1-2).rem_euclid(107)),(0,0),"on the Desktop grid");
+            assert!(monitor_rect(&monitors[0]).contains(at));
+            assert!(![(11,2),(86,2),(2411,1216)].contains(&at));
+        }
+        targets.sort();
+        targets.dedup();
+        assert_eq!(targets.len(),2,"every moved icon gets its own cell");
+        let after=apply(&items,&moves);
+        assert_eq!(plan_interrupted_unstack(&after,&monitors,cell,&none,None),Ok(vec![]));
+    }
+
+    #[test]
+    fn unstack_ignores_box_and_park_icons_for_the_grid_and_falls_back_to_the_default_grid(){
+        let monitors=[monitor("main",0,0,96,true)];
+        let cell=(75,107);
+        // Box icons sit on a Box grid that is not the Desktop grid.
+        let boxes=["c:\\d\\x.lnk","c:\\d\\y.lnk"].map(String::from).into_iter().collect::<BTreeSet<_>>();
+        let items=vec![
+            item("C:\\d\\a.lnk","a",161,216),
+            item("C:\\d\\x.lnk","x",1003,507),
+            item("C:\\d\\y.lnk","y",1078,507),
+            item("C:\\d\\p1.lnk","p1",2411,1216),
+            item("C:\\d\\p2.lnk","p2",2411,1216),
+        ];
+        let moves=plan_interrupted_unstack(&items,&monitors,cell,&boxes,Some((2411,1216))).unwrap();
+        assert_eq!(moves.len(),1);
+        let at=moves[0].1;
+        assert_eq!(((at.0-11).rem_euclid(75),(at.1-2).rem_euclid(107)),(0,0));
+        // No single loose icon verifies a grid: Explorer's default grid on the work area.
+        let only_stack=vec![item("C:\\d\\p1.lnk","p1",500,500),item("C:\\d\\p2.lnk","p2",500,500)];
+        let moves=plan_interrupted_unstack(&only_stack,&monitors,cell,&BTreeSet::new(),Some((500,500))).unwrap();
+        let at=moves[0].1;
+        assert_eq!(((at.0-11).rem_euclid(75),(at.1-2).rem_euclid(107)),(0,0));
+    }
+
+    #[test]
+    fn unstack_on_a_125_percent_monitor_uses_its_scaled_grid(){
+        let monitors=[monitor("main",0,0,96,true),monitor("side",2560,-1,120,false)];
+        let cell=(75,107);
+        let none=BTreeSet::new();
+        let items=vec![
+            item("C:\\d\\a.lnk","a",11,2),
+            item("C:\\d\\b.lnk","b",86,109),
+            item("C:\\d\\p1.lnk","p1",4800,1200),
+            item("C:\\d\\p2.lnk","p2",4800,1200),
+        ];
+        let moves=plan_interrupted_unstack(&items,&monitors,cell,&none,Some((4800,1200))).unwrap();
+        assert_eq!(moves.len(),1);
+        let at=moves[0].1;
+        assert!(monitor_rect(&monitors[1]).contains(at),"stays on the monitor it was parked on");
+        // 125%: cells 94×134 from the scaled main offset (11,2)->(14,2) on that monitor.
+        assert_eq!(((at.0-2574).rem_euclid(94),(at.1-1).rem_euclid(134)),(0,0));
+        assert_eq!(plan_interrupted_unstack(&apply(&items,&moves),&monitors,cell,&none,None),Ok(vec![]));
+    }
+
+    #[test]
+    fn unstack_leaves_a_tidy_desktop_alone(){
+        let monitors=[monitor("main",0,0,96,true)];
+        let tidy=vec![item("C:\\d\\a.lnk","a",11,2),item("C:\\d\\b.lnk","b",86,2),
+            item("C:\\d\\z.lnk","z",3000,300)];
+        assert_eq!(plan_interrupted_unstack(&tidy,&monitors,(75,107),&BTreeSet::new(),None),Ok(vec![]));
     }
 
     #[test]

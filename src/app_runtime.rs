@@ -1034,6 +1034,10 @@ pub(super) async fn run() {
                 } else if topology_changed {
                     host::event("WARN", "native_chrome.monitor_changed",
                         "Monitor topology changed during an unsafe or repeated transition; exiting safely");
+                    if !native_relaunch_requested {
+                        native_relaunch_requested = true;
+                        request_relaunch_after_detach();
+                    }
                     if let Some(h) = app.host.as_mut() { h.quit = true; }
                 }
             }
@@ -1539,7 +1543,12 @@ pub(super) async fn run() {
                     .is_some_and(|baseline|observed.is_empty() || *baseline!=observed)
                     || debug_change {
                     host::event("WARN","native_chrome.monitor_changed",
-                        "Monitor topology changed; exiting safely, detaching native filter; original icon layout untouched");
+                        "Monitor topology changed; exiting safely, detaching native filter; reopening once the layout settles");
+                    #[cfg(windows)]
+                    if native_desktop_mode && !automation && !native_relaunch_requested {
+                        native_relaunch_requested = true;
+                        request_relaunch_after_detach();
+                    }
                     if let Some(h)=app.host.as_mut(){h.quit=true;}
                 }
             }
