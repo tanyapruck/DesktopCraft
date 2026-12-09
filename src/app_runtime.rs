@@ -728,6 +728,11 @@ pub(super) async fn run() {
                 let _=std::fs::write(path,
                     serde_json::to_vec_pretty(&report).unwrap_or_default());
             }
+            // An automatic reopen that meets a still-stalled Explorer tries
+            // again later, within the same relaunch budget.
+            if std::env::var_os(RELAUNCHED_ENV).is_some() {
+                request_relaunch_after_detach();
+            }
             app.host_exit();
             return;
         }
@@ -824,6 +829,8 @@ pub(super) async fn run() {
     let mut native_display_checked_at=std::time::Instant::now();
     #[cfg(windows)]
     let mut last_native_rebind_attempt: Option<std::time::Instant> = None;
+    #[cfg(windows)]
+    let mut native_relaunch_requested = false;
     // Real Native Desktop changes are acknowledged by the Explorer layout
     // worker as one transaction. This is the last accepted in-memory State
     // to restore if the user's Header/Page/Rollup edit is refused.
@@ -996,6 +1003,7 @@ pub(super) async fn run() {
                             &mut native_last_accepted_state, &mut native_last_accepted_revealed,
                             &mut native_last_accepted_hidden, &mut last_saved_state,
                             &mut last_seen_state, &mut native_display_baseline, get_time(),
+                            true,
                         ) {
                             Ok(worker) => {
                                 native_two_box_worker = Some(worker);
@@ -1007,17 +1015,29 @@ pub(super) async fn run() {
                             }
                             Err(reason) => {
                                 host::event("WARN", "native_desktop.rebind_refused", &reason);
+                                if !native_relaunch_requested {
+                                    native_relaunch_requested = true;
+                                    request_relaunch_after_detach();
+                                }
                                 if let Some(h) = app.host.as_mut() { h.quit = true; }
                             }
                         }
                     } else {
                         host::event("WARN", "native_desktop.rebind_refused",
                             "Detach, exact recovery or stable display preflight not verified");
+                        if !native_relaunch_requested {
+                            native_relaunch_requested = true;
+                            request_relaunch_after_detach();
+                        }
                         if let Some(h) = app.host.as_mut() { h.quit = true; }
                     }
                 } else if topology_changed {
                     host::event("WARN", "native_chrome.monitor_changed",
                         "Monitor topology changed during an unsafe or repeated transition; exiting safely");
+                    if !native_relaunch_requested {
+                        native_relaunch_requested = true;
+                        request_relaunch_after_detach();
+                    }
                     if let Some(h) = app.host.as_mut() { h.quit = true; }
                 }
             }
@@ -1523,7 +1543,12 @@ pub(super) async fn run() {
                     .is_some_and(|baseline|observed.is_empty() || *baseline!=observed)
                     || debug_change {
                     host::event("WARN","native_chrome.monitor_changed",
-                        "Monitor topology changed; exiting safely, detaching native filter; original icon layout untouched");
+                        "Monitor topology changed; exiting safely, detaching native filter; reopening once the layout settles");
+                    #[cfg(windows)]
+                    if native_desktop_mode && !automation && !native_relaunch_requested {
+                        native_relaunch_requested = true;
+                        request_relaunch_after_detach();
+                    }
                     if let Some(h)=app.host.as_mut(){h.quit=true;}
                 }
             }
@@ -1778,6 +1803,7 @@ pub(super) async fn run() {
                         &mut last_seen_state,
                         &mut native_display_baseline,
                         input.time,
+                        false,
                     ) {
                         Ok(worker) => {
                             native_two_box_worker = Some(worker);
@@ -2030,6 +2056,12 @@ pub(super) async fn run() {
                 if !exiting {
                     host::event("WARN","native_desktop.worker_not_ready",
                         "Native Explorer filter detached; exiting UI before any more file interactions");
+                    // The worker stopped on its own while the UI was busy, so
+                    // the in-place rebind could not run. Reopen after exit.
+                    if !native_relaunch_requested {
+                        native_relaunch_requested = true;
+                        request_relaunch_after_detach();
+                    }
                 }
                 let reason = if exiting {
                     "DesktopCraft exited before Explorer confirmed the change"

@@ -24,6 +24,8 @@ mod transaction_drag;
 mod transaction_restore;
 pub use journal_archive::archive_stale_recovery_journal;
 pub use journal_archive::recover_and_archive_stale_journal;
+pub use journal_archive::archive_unmoved_recovery_journal;
+pub use journal_archive::unstack_interrupted_desktop;
 pub(crate) use move_planning::split_displaced_hidden_park;
 pub(crate) use inventory::InventoryReconcileOutcome;
 pub(crate) use inventory::reconcile_desktop_inventory;
